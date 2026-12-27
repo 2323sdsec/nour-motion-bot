@@ -1,0 +1,22 @@
+# Render free web service = bot front-end only (chat/polling/dispatch).
+# Heavy Chromium/Vids/render runs on GitHub Actions (public repo, free).
+services:
+  - type: web
+    name: nour-motion-bot
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile.render
+    healthCheckPath: /health
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: LOGIN_WORKER_URL
+        sync: false
+      - key: LOGIN_PROXY_KEY
+        sync: false
+      - key: GH_DISPATCH_TOKEN
+        sync: false
+      - key: BOT_FRONT_ONLY
+        value: "1"

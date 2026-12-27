@@ -1,0 +1,22 @@
+# Slim front-end image for Render free (512MB): no Chromium, no gflow.
+# Generation happens on GitHub Actions; this only chats and dispatches.
+FROM python:3.12-slim-bookworm
+ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 BOT_FRONT_ONLY=1
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ffmpeg curl libcairo2 libglib2.0-0 libgl1 \
+      fonts-noto-extra fonts-dejavu-core ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY requirements.txt ./
+RUN pip install -r requirements.txt
+COPY *.py ./
+COPY assets-svg ./assets-svg
+COPY mcp-config.example.json proxy.json.example ./
+RUN mkdir -p fonts models assets output scenarios/inbox scenarios/elements \
+      scenarios/vids-queue vids-home/profile gflow-home \
+ && KUFI=$(find /usr/share/fonts -iname 'NotoKufiArabic*ExtraBold*' | head -1); \
+    [ -n "$KUFI" ] && cp "$KUFI" fonts/NotoKufiArabic-ExtraBold.ttf || true; \
+    cp /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf fonts/ || true; \
+    python -c "import cairosvg,glob,os; [cairosvg.svg2png(url=f, write_to='assets/'+os.path.splitext(os.path.basename(f))[0]+'.png', output_width=800) for f in glob.glob('assets-svg/*.svg')]"
+CMD ["python", "health_wrapper.py"]

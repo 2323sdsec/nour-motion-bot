@@ -26,6 +26,11 @@ import pipeline
 import vids_bridge
 import flow_gen
 import vids_gen
+import dispatch as gh_dispatch
+
+# Render front-end mode: chat/polling/dispatch only. Heavy Chromium
+# generation + assembly run on GitHub Actions; session in Cloudflare KV.
+FRONT_ONLY = os.environ.get("BOT_FRONT_ONLY", "").strip().lower() in ("1", "true", "yes")
 from map_extract import _extract_map_ocr
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -38,6 +43,10 @@ _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 def _load_proxy():
+    _u = os.environ.get("LOGIN_WORKER_URL", "").strip().rstrip("/")
+    _k = os.environ.get("LOGIN_PROXY_KEY", "").strip()
+    if _u and _k and os.environ.get("BOT_USE_PROXY", "").strip() in ("1", "true"):
+        return {"url": _u, "key": _k}
     try:
         with open(os.path.join(_BASE_DIR, "proxy.json"),
                   encoding="utf-8") as fh:
@@ -471,6 +480,31 @@ def handle_map_photo(chat_id, msg, vids=False, tool=None):
     # Direct generation from his account by default (Google Vids);
     # local work is assembly only, never the broken local render.
     tool = tool or "vids"
+    if FRONT_ONLY:
+        photos = msg.get("photo") or []
+        file_id = photos[-1].get("file_id", "") if photos else ""
+        if not file_id:
+            send(chat_id, "أرسل الخريطة كصورة هنا.")
+            return
+        last[chat_id] = {"file_id": file_id, "tool": tool}
+        state.pop(chat_id, None)
+        if tool != "vids":
+            send(chat_id, "في وضع الاستضافة المستقلة التوليد الحين عبر "
+                          "Google Vids في GitHub Actions. أرسلها لفيدز "
+                          "أو قل «فيدز».", tool_menu(tool))
+            return
+        ok, note = gh_dispatch.dispatch("vids-gen://", chat_id, file_id)
+        if ok:
+            send(chat_id, "استلمت الخريطة ✅ أرسلتها للتوليد في "
+                          "Google Vids بحسابك (GitHub Actions). "
+                          "أولّد كل مشهد، أجمعها بالعناوين العربية "
+                          "والمؤثرات، وأرسل الفيديو هنا. ما تحتاج "
+                          "تسوي شي.", tool_menu(tool))
+        else:
+            send(chat_id, "استلمت الخريطة بس تعثّر بدء التوليد: "
+                          f"{note}. تحقق من GH_DISPATCH_TOKEN في "
+                          "إعدادات الاستضافة.")
+        return
     try:
         image = download_photo(msg, chat_id)
     except Exception as exc:
@@ -564,6 +598,19 @@ def start_tool(chat_id, tool="vids"):
     """Queue the last map for Flow/Gemini/Vids, or ask for a map."""
     tool = tool if tool in vids_bridge.TOOL_NAMES else "vids"
     name = vids_bridge.TOOL_NAMES[tool]
+    if FRONT_ONLY:
+        entry = last.get(chat_id) or {}
+        if tool == "vids" and entry.get("file_id"):
+            ok, note = gh_dispatch.dispatch(
+                "vids-gen://", chat_id, entry["file_id"])
+            send(chat_id, "أرسلتها للتوليد في Google Vids ✅ "
+                          "أرسل الفيديو هنا بعد التجميع."
+                 if ok else f"تعثّر بدء التوليد: {note}")
+            return
+        state[chat_id] = {"stage": "tool_map", "tool": tool}
+        send(chat_id, f"تمام، {name} 🎬 أرسل صورة الخريطة هنا "
+                      "وأبدأ التوليد مباشرة.")
+        return
     sc = _pipeline_scenario(chat_id)
     if not sc:
         state[chat_id] = {"stage": "tool_map", "tool": tool}
@@ -683,6 +730,15 @@ def start_vids_login(chat_id):
     link showing that browser. Password is typed into Google's page
     in the bot's browser only — never in Telegram, never logged."""
     global _vids_login_proc
+    if FRONT_ONLY:
+        ok, note = gh_dispatch.dispatch("vids-login://", chat_id)
+        send(chat_id, "أفتح متصفح التوليد على Vids وأرسل لك رابط "
+                      "دخول مؤقتًا هنا خلال لحظات… سجّل مرة واحدة "
+                      "في صفحة قوقل، والجلسة تنحفظ مشفّرة، وبعدها "
+                      "أولّد وحدي."
+             if ok else f"تعثّر بدء الدخول: {note}. تحقق من "
+                        "GH_DISPATCH_TOKEN في إعدادات الاستضافة.")
+        return
     if vids_gen.auth_ready():
         send(chat_id, "✅ جلسة Vids مسجلة عندي أصلًا، أولّد من حسابك مباشرة.")
         return
@@ -723,6 +779,8 @@ def start_vids_login(chat_id):
 
 def _vids_waiting_note(chat_id, tool):
     """Honest status instead of silent waiting when no bot session."""
+    if FRONT_ONLY:
+        return False
     if tool == "vids" and not vids_gen.auth_ready():
         send(chat_id,
              "⚠️ بصراحة: مهمتك في الانتظار لأن جلسة Vids لسه ما تسجّلت "
@@ -772,7 +830,7 @@ def account_view(chat_id):
         "جلسة الأداة المسجلة بحسابك عندي أنا، ثم أجمع المقاطع "
         "بالعناوين العربية والمؤثرات وأرسلها هنا. خلص حد أداة؟ قل "
         "«خلص فلو» مثلًا وأقترح غيرها.\n"
-        f"• جلسة Vids عندي: {'مسجلة ✅ أولّد وحدي' if vids_gen.auth_ready() else 'لسه ما تسجّلت — اضغط «🔐 دخول Vids عند البوت» مرة واحدة'}\n"
+        f"• جلسة Vids عندي: {'محفوظة مشفّرة للتوليد المستقل — الدخول مرة واحدة من الزر تحت' if FRONT_ONLY else ('مسجلة ✅ أولّد وحدي' if vids_gen.auth_ready() else 'لسه ما تسجّلت — اضغط «🔐 دخول Vids عند البوت» مرة واحدة')}\n"
         "بلا كلمة سر داخل تيليجرام أبدًا: الدخول من الزر تحت في صفحة "
         "قوقل داخل متصفحي، والجلسة تنحفظ عندي. عدّل بريدك بكتابة: بريدي name@gmail.com — "
         "أو «احذف حسابي».")
@@ -1160,12 +1218,16 @@ def main():
         ]})
     except Exception as exc:
         print("setMyCommands error:", exc, flush=True)
-    threading.Thread(target=_vids_watcher, daemon=True).start()
-    print("vids watcher: on (scenarios/vids-queue)", flush=True)
-    flow_gen.set_notify(send)
-    vids_gen.set_notify(send)
-    flow_gen.start_watcher()
-    vids_gen.start_watcher()
+    if FRONT_ONLY:
+        print("front-only: generation/assembly watchers OFF "
+              "(GitHub Actions dispatches instead)", flush=True)
+    else:
+        threading.Thread(target=_vids_watcher, daemon=True).start()
+        print("vids watcher: on (scenarios/vids-queue)", flush=True)
+        flow_gen.set_notify(send)
+        vids_gen.set_notify(send)
+        flow_gen.start_watcher()
+        vids_gen.start_watcher()
     offset = 0
     while True:
         try:

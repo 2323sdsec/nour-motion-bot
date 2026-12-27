@@ -104,10 +104,36 @@ async function loginRelay(request, env, url) {
   return new Response("Not found", { status: 404 });
 }
 
+
+// --- Encrypted session state (KV) + Render keep-alive ---
+// /state/session/<n|count>: Fernet-encrypted Vids/Flow session chunks
+// from GitHub Actions runners (X-Proxy-Key auth, same as login relay).
+// Nothing plaintext is stored; STATE_KEY lives only in Actions secrets.
+async function handleState(request, env, url) {
+  if (!keyMatches(request.headers.get("X-Proxy-Key"), env.PROXY_KEY)) {
+    return new Response("Forbidden", { status: 403 });
+  }
+  const key = url.pathname.slice("/state/".length);
+  if (!/^session\/(\d+|count)$/.test(key)) {
+    return new Response("bad key", { status: 400 });
+  }
+  if (request.method === "PUT") {
+    await env.LOGIN_KV.put("state:" + key, await request.arrayBuffer());
+    return new Response("ok");
+  }
+  if (request.method === "GET") {
+    const value = await env.LOGIN_KV.get("state:" + key, "arrayBuffer");
+    return value ? new Response(value)
+                 : new Response("", { status: 404 });
+  }
+  return new Response("method", { status: 405 });
+}
+
 export default {
   async fetch(request, env) {
     const _u = new URL(request.url);
     if (_u.pathname.startsWith("/login")) return loginRelay(request, env, _u);
+    if (_u.pathname.startsWith("/state/")) return handleState(request, env, _u);
     if (!keyMatches(request.headers.get("X-Proxy-Key"), env.PROXY_KEY)) {
       return new Response("Forbidden", { status: 403 });
     }
@@ -141,5 +167,13 @@ export default {
         "Content-Type": resp.headers.get("Content-Type") || "application/json",
       },
     });
+  },
+  // Cron "*/10 * * * *": keep Render free front-end awake
+  // (15-min idle spin-down). No-op until RENDER_URL var is set.
+  async scheduled(event, env, ctx) {
+    if (env.RENDER_URL) {
+      ctx.waitUntil(fetch(env.RENDER_URL.replace(/\/$/, "") + "/health")
+        .catch(() => {}));
+    }
   },
 };
