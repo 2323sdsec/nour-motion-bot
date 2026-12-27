@@ -12,7 +12,7 @@ COPY requirements.txt ./
 RUN pip install -r requirements.txt
 COPY *.py ./
 COPY assets-svg ./assets-svg
-COPY mcp-config.example.json proxy.json.example ./
+COPY mcp-config.example.json ./
 RUN mkdir -p fonts models assets output scenarios/inbox scenarios/elements \
       scenarios/vids-queue vids-home/profile gflow-home \
  && KUFI=$(find /usr/share/fonts -iname 'NotoKufiArabic*ExtraBold*' | head -1); \

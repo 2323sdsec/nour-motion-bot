@@ -17,7 +17,6 @@ arabic-motion-bot.service
 .gitignore
 README.md
 proxy.json
-proxy.json.example
 proxy-env
 cloudflare-worker.js
 gflow-home/

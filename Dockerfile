@@ -28,7 +28,7 @@ RUN pip install -r requirements.txt \
 
 COPY *.py ./
 COPY assets-svg ./assets-svg
-COPY mcp-config.example.json proxy.json.example ./
+COPY mcp-config.example.json ./
 COPY entrypoint.sh ./
 RUN chmod +x entrypoint.sh \
  && mkdir -p fonts models assets output scenarios/inbox scenarios/elements \
