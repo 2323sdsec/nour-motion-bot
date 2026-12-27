@@ -29,8 +29,11 @@ Render/Railway/SnapDeploy/Back4app ‏512MB أو أقل وبلا Volume (Railway
 1. Render: حساب بـGitHub (بلا بطاقة) → New → Blueprint → مستودع
    nour-motion-bot (يقرأ render.yaml) → خطة Free.
 2. متغيرات Render: TELEGRAM_BOT_TOKEN, GEMINI_API_KEY,
-   LOGIN_WORKER_URL, LOGIN_PROXY_KEY, GH_DISPATCH_TOKEN
-   (PAT دقيق: Actions write على هذا المستودع فقط).
+   LOGIN_WORKER_URL, LOGIN_PROXY_KEY.
+   توكن GitHub (PAT دقيق: Actions write على هذا المستودع فقط) يُضاف
+   مخفيًا داخل تيليجرام: «حسابي» ← «🔑 إضافة التوكن (مخفي)» —
+   رسالته تُحذف فورًا ويُحفظ مشفّرًا في KV. GH_DISPATCH_TOKEN
+   في Render بديل اختياري فقط.
 3. أسرار Actions تضاف: STATE_KEY (أي عبارة سرية طويلة) +
    LOGIN_WORKER_URL + LOGIN_PROXY_KEY (الموجودان: التوكن وGemini).
 4. إيقاف النسخة المحلية حتى لا يتصارع بوتان على نفس التوكن.
@@ -57,5 +60,5 @@ Render/Railway/SnapDeploy/Back4app ‏512MB أو أقل وبلا Volume (Railway
           STATE_KEY: ${{ secrets.STATE_KEY }}
 ```
 
-وبعد إنشاء خدمة Render: متغير RENDER_URL في Worker (رابط الخدمة)
-حتى يعمل keep-alive كل 10 دقائق (الـcron مضبوط أصلًا).
+متغير RENDER_URL مضبوط في Worker على رابط الخدمة، وkeep-alive
+ينادي /health كل 10 دقائق (الـcron مضبوط أصلًا).

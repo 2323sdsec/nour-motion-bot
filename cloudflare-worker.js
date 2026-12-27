@@ -129,11 +129,82 @@ async function handleState(request, env, url) {
   return new Response("method", { status: 405 });
 }
 
+// --- Hidden GitHub dispatch token (added by owner inside Telegram) ---
+// The bot deletes the owner's token message immediately and PUTs the
+// value here. Stored in KV AES-GCM-encrypted with a key derived from
+// BOT_TOKEN; only a caller presenting the bot token (the bot itself on
+// Render) or the proxy key can read/replace it. First chat to save
+// claims ownership; only that chat may replace/delete afterwards.
+// The token is never logged or echoed.
+async function ghTokenKey(env) {
+  const digest = await crypto.subtle.digest(
+    "SHA-256", new TextEncoder().encode(env.BOT_TOKEN || ""));
+  return crypto.subtle.importKey("raw", digest, "AES-GCM", false,
+                                 ["encrypt", "decrypt"]);
+}
+function b64(bytes) {
+  let s = "";
+  for (const b of new Uint8Array(bytes)) s += String.fromCharCode(b);
+  return btoa(s);
+}
+function unb64(text) {
+  return Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+}
+async function handleGhToken(request, env, url) {
+  const authed = keyMatches(request.headers.get("X-Bot-Token"), env.BOT_TOKEN)
+    || keyMatches(request.headers.get("X-Proxy-Key"), env.PROXY_KEY);
+  if (!authed) return new Response("Forbidden", { status: 403 });
+  const raw = await env.LOGIN_KV.get("gh-token");
+  const saved = raw ? JSON.parse(raw) : null;
+  const json = (obj, status = 200) => new Response(JSON.stringify(obj),
+    { status, headers: { "Content-Type": "application/json",
+                         "Cache-Control": "no-store" } });
+  if (url.pathname === "/gh-token/status") {
+    return json({ set: !!saved, owner: saved ? saved.owner : null });
+  }
+  if (request.method === "GET") {
+    if (!saved) return json({ set: false, owner: null, token: "" });
+    const plain = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: unb64(saved.iv) },
+      await ghTokenKey(env), unb64(saved.ct));
+    return json({ set: true, owner: saved.owner,
+                  token: new TextDecoder().decode(plain) });
+  }
+  if (request.method === "PUT" || request.method === "POST") {
+    const { owner, token, action } = await request.json();
+    if (action === "delete") {
+      if (saved && String(saved.owner) !== String(owner))
+        return json({ ok: false, error: "owner mismatch" }, 403);
+      await env.LOGIN_KV.delete("gh-token");
+      return json({ ok: true });
+    }
+    if (!owner || !token) return json({ ok: false }, 400);
+    if (saved && String(saved.owner) !== String(owner))
+      return json({ ok: false, error: "owner mismatch" }, 403);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv }, await ghTokenKey(env),
+      new TextEncoder().encode(String(token)));
+    await env.LOGIN_KV.put("gh-token", JSON.stringify(
+      { owner: String(owner), iv: b64(iv), ct: b64(ct) }));
+    return json({ ok: true });
+  }
+  if (request.method === "DELETE") {
+    const { owner } = await request.json().catch(() => ({}));
+    if (saved && String(saved.owner) !== String(owner))
+      return json({ ok: false, error: "owner mismatch" }, 403);
+    await env.LOGIN_KV.delete("gh-token");
+    return json({ ok: true });
+  }
+  return new Response("method", { status: 405 });
+}
+
 export default {
   async fetch(request, env) {
     const _u = new URL(request.url);
     if (_u.pathname.startsWith("/login")) return loginRelay(request, env, _u);
     if (_u.pathname.startsWith("/state/")) return handleState(request, env, _u);
+    if (_u.pathname.startsWith("/gh-token")) return handleGhToken(request, env, _u);
     if (!keyMatches(request.headers.get("X-Proxy-Key"), env.PROXY_KEY)) {
       return new Response("Forbidden", { status: 403 });
     }

@@ -4,21 +4,29 @@
 Uses the EXISTING render.yml workflow (no new workflow file needed):
 the mode is encoded in the map_url input, e.g. "vids-login://",
 "vids-gen://<job_id>", "render://<file_id>". actions_render.py branches
-on that prefix. GH_DISPATCH_TOKEN is a fine-grained PAT limited to
-Actions: write on 2323sdsec/nour-motion-bot, set by the owner in
-Render env vars only -- never in code or chat.
+on that prefix.
+
+Token: the owner adds it hidden inside Telegram (حسابي ← إضافة التوكن);
+it is kept encrypted in Cloudflare KV (token_store.py). The
+GH_DISPATCH_TOKEN env var remains a fallback. Either way whitespace is
+stripped -- a phone paste with newlines inside the PAT used to break
+the Authorization header and leak the value into the error message.
+Errors returned here never contain the token.
 """
 import json
 import os
+import urllib.error
 import urllib.request
+
+import token_store
 
 REPO = os.environ.get("GH_REPO", "2323sdsec/nour-motion-bot")
 
 
 def dispatch(mode, chat_id="", file_id=""):
-    token = os.environ.get("GH_DISPATCH_TOKEN", "").strip()
+    token = token_store.resolve_token()
     if not token:
-        return False, "GH_DISPATCH_TOKEN غير مضبوط"
+        return False, "التوكن غير مضبوط"
     url = (f"https://api.github.com/repos/{REPO}"
            "/actions/workflows/render.yml/dispatches")
     payload = {"ref": "main", "inputs": {
@@ -28,9 +36,12 @@ def dispatch(mode, chat_id="", file_id=""):
         url, data=json.dumps(payload).encode(), method="POST",
         headers={"Authorization": f"Bearer {token}",
                  "Accept": "application/vnd.github+json",
-                 "Content-Type": "application/json"})
+                 "Content-Type": "application/json",
+                 "User-Agent": "Mozilla/5.0 (compatible; NourMotionBot/1.0)"})
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return resp.status in (201, 204), f"HTTP {resp.status}"
-    except Exception as exc:  # never log the token
-        return False, str(exc)[:200]
+    except urllib.error.HTTPError as exc:
+        return False, f"GitHub رفض الطلب (HTTP {exc.code})"
+    except Exception:
+        return False, "تعذّر الوصول إلى GitHub"

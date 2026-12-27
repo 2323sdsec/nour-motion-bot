@@ -27,6 +27,7 @@ import vids_bridge
 import flow_gen
 import vids_gen
 import dispatch as gh_dispatch
+import token_store
 
 # Render front-end mode: chat/polling/dispatch only. Heavy Chromium
 # generation + assembly run on GitHub Actions; session in Cloudflare KV.
@@ -184,7 +185,8 @@ WELCOME = (
     "• «سيناريوهاتي» لعرض المحفوظة، أو «مساعدة»\n"
     "• أزرار Flow وGemini وGoogle Vids تحت: اختر أداة وأولّد مشاهد "
     "خريطتك فيها بحسابك الواحد وأجمعها لك\n"
-    "• زر «👤 حسابي» تحت: بريدك وحالة الأدوات وروابط تسجيل الدخول\n"
+    "• زر «👤 حسابي» تحت: بريدك وحالة الأدوات وروابط تسجيل الدخول، "
+    "وفيه «🔑 إضافة التوكن (مخفي)»\n"
     "• «/closeall» أو زر «🧹 Close all»: يقفل كل المهام السابقة "
     "وينظّف قائمة الانتظار\n\n"
     "الأزرار تحت اختيارية، الكتابة تكفي."
@@ -403,6 +405,10 @@ def handle_callback(cb):
         send_account(chat_id)
     elif data == "vids_login":
         start_vids_login(chat_id)
+    elif data == "gh_token":
+        start_gh_token(chat_id)
+    elif data == "gh_token_delete":
+        delete_gh_token(chat_id)
     elif data == "closeall":
         close_all_chat(chat_id)
     elif data == "profile":
@@ -502,8 +508,8 @@ def handle_map_photo(chat_id, msg, vids=False, tool=None):
                           "تسوي شي.", tool_menu(tool))
         else:
             send(chat_id, "استلمت الخريطة بس تعثّر بدء التوليد: "
-                          f"{note}. تحقق من GH_DISPATCH_TOKEN في "
-                          "إعدادات الاستضافة.")
+                          f"{note}. أضف التوكن من «حسابي» ← "
+                          "«🔑 إضافة التوكن (مخفي)».")
         return
     try:
         image = download_photo(msg, chat_id)
@@ -736,8 +742,8 @@ def start_vids_login(chat_id):
                       "دخول مؤقتًا هنا خلال لحظات… سجّل مرة واحدة "
                       "في صفحة قوقل، والجلسة تنحفظ مشفّرة، وبعدها "
                       "أولّد وحدي."
-             if ok else f"تعثّر بدء الدخول: {note}. تحقق من "
-                        "GH_DISPATCH_TOKEN في إعدادات الاستضافة.")
+             if ok else f"تعثّر بدء الدخول: {note}. أضف التوكن من "
+                        "«حسابي» ← «🔑 إضافة التوكن (مخفي)».")
         return
     if vids_gen.auth_ready():
         send(chat_id, "✅ جلسة Vids مسجلة عندي أصلًا، أولّد من حسابك مباشرة.")
@@ -793,10 +799,83 @@ def _vids_waiting_note(chat_id, tool):
     return False
 
 
+def _gh_token_owner_ok(chat_id):
+    """First chat to save claims the token slot; only it may change it.
+    OWNER_CHAT_ID env var, when set, overrides the claim."""
+    owner_env = os.environ.get("OWNER_CHAT_ID", "").strip()
+    if owner_env:
+        return str(chat_id) == owner_env
+    owner = token_store.status().get("owner")
+    return owner is None or str(owner) == str(chat_id)
+
+
+def start_gh_token(chat_id):
+    """Hidden token entry: paste in chat, message deleted instantly."""
+    if not _gh_token_owner_ok(chat_id):
+        send(chat_id, "إضافة التوكن لصاحب البوت فقط.")
+        return
+    state[chat_id] = {"stage": "gh_token"}
+    send(chat_id,
+         "🔑 الصق التوكن هنا في رسالة واحدة.\n"
+         "• أحذف رسالتك فور وصولها، ولا يظهر التوكن ولا يُسجّل.\n"
+         "• لو جاء على أسطر متعددة أنظّفه بنفسي.\n"
+         "• يتحقق منه عند GitHub ثم ينحفظ مشفّرًا، ويبقى حتى بعد "
+         "نوم الاستضافة.\n"
+         "أو قل «إلغاء».")
+
+
+def handle_gh_token_text(chat_id, msg, text):
+    """Delete first, then validate + save. Never echo the value."""
+    try:
+        call("deleteMessage", {"chat_id": chat_id,
+                               "message_id": msg["message_id"]})
+    except Exception:
+        pass
+    state.pop(chat_id, None)
+    if not _gh_token_owner_ok(chat_id):
+        send(chat_id, "حذفت الرسالة. إضافة التوكن لصاحب البوت فقط.")
+        return
+    token = token_store.clean_token(text)
+    if not token:
+        send(chat_id, "حذفت الرسالة. ما عرفت التوكن — الصقه كاملًا من "
+                      "«حسابي» ← «🔑 إضافة التوكن (مخفي)».")
+        return
+    ok, code = token_store.verify_with_github(token, gh_dispatch.REPO)
+    if not ok:
+        send(chat_id, "حذفت الرسالة. GitHub رفض التوكن"
+                      + (f" (HTTP {code})" if code else "")
+                      + " — تأكد أنه جديد وبصلاحية Actions على "
+                        "المستودع، ثم أعد إضافته من «حسابي».")
+        return
+    try:
+        token_store.save(chat_id, token)
+    except Exception:
+        send(chat_id, "حذفت الرسالة، والتوكن سليم، بس تعذّر حفظه "
+                      "مشفّرًا الحين. أعد المحاولة بعد لحظات.")
+        return
+    send(chat_id, "✅ انحفظ التوكن مخفيًا ومشفّرًا. رسالتك انحذفت، "
+                  "وما يحتاج تضيفه في الاستضافة. أرسل الخريطة وأولّد.",
+         MAIN_MENU)
+
+
+def delete_gh_token(chat_id):
+    if not _gh_token_owner_ok(chat_id):
+        send(chat_id, "حذف التوكن لصاحب البوت فقط.")
+        return
+    try:
+        token_store.delete(chat_id)
+        send(chat_id, "🗑 انحذف التوكن المحفوظ. أضف واحدًا جديدًا من "
+                      "«حسابي» متى ما بغيت.")
+    except Exception:
+        send(chat_id, "تعذّر حذف التوكن الحين. حاول بعد لحظات.")
+
+
 ACCOUNT_MENU = {"inline_keyboard": [
     [{"text": "🔐 دخول Flow", "url": "https://labs.google/fx/tools/flow"},
      {"text": "🔐 دخول Gemini", "url": "https://gemini.google.com"},
      {"text": "🔐 دخول Vids عند البوت", "callback_data": "vids_login"}],
+    [{"text": "🔑 إضافة التوكن (مخفي)", "callback_data": "gh_token"},
+     {"text": "🗑 حذف التوكن", "callback_data": "gh_token_delete"}],
     [{"text": "🌊 Flow", "callback_data": "tool:flow"},
      {"text": "✨ Gemini", "callback_data": "tool:gemini"},
      {"text": "🎬 Vids", "callback_data": "tool:vids"}],
@@ -831,6 +910,7 @@ def account_view(chat_id):
         "بالعناوين العربية والمؤثرات وأرسلها هنا. خلص حد أداة؟ قل "
         "«خلص فلو» مثلًا وأقترح غيرها.\n"
         f"• جلسة Vids عندي: {'محفوظة مشفّرة للتوليد المستقل — الدخول مرة واحدة من الزر تحت' if FRONT_ONLY else ('مسجلة ✅ أولّد وحدي' if vids_gen.auth_ready() else 'لسه ما تسجّلت — اضغط «🔐 دخول Vids عند البوت» مرة واحدة')}\n"
+        f"• توكن GitHub: {'محفوظ مخفيًا ومشفّرًا ✅' if token_store.status()['set'] else 'غير مضبوط — اضغط «🔑 إضافة التوكن (مخفي)» تحت والصقه، أحذف رسالتك فورًا'}\n"
         "بلا كلمة سر داخل تيليجرام أبدًا: الدخول من الزر تحت في صفحة "
         "قوقل داخل متصفحي، والجلسة تنحفظ عندي. عدّل بريدك بكتابة: بريدي name@gmail.com — "
         "أو «احذف حسابي».")
@@ -845,7 +925,13 @@ def handle_account_text(chat_id, text):
     """Non-secret account card only; reject anything secret-looking."""
     t = _norm(text)
     account = pipeline.load_account(chat_id)
-    if re.search(r"(كلمه السر|كلمة السر|password|توكن|token|api[_ -]?key)", t) \
+    if "توكن" in t or "token" in t:
+        if any(w in t for w in ("احذف", "حذف")):
+            delete_gh_token(chat_id)
+        else:
+            start_gh_token(chat_id)
+        return True
+    if re.search(r"(كلمه السر|كلمة السر|password|api[_ -]?key)", t) \
             and not any(w in t for w in ("بريدي", "فعّل", "فعل", "نقاط", "احذف")):
         send(chat_id, pipeline.ACCOUNT_NOTE)
         return True
@@ -1008,6 +1094,16 @@ def handle_message(msg):
 
     if not text:
         send(chat_id, "وصلتني رسالتك. اكتب لي وش تبغا، أو أرسل صورة خريطة، أو قل «مساعدة».")
+        return
+    # Hidden token: a pasted PAT anywhere is deleted + saved, never echoed.
+    if stage == "gh_token" and not _is_cancel(text):
+        handle_gh_token_text(chat_id, msg, text)
+        return
+    if token_store.looks_like_token(text):
+        handle_gh_token_text(chat_id, msg, text)
+        return
+    if text.startswith("/token"):
+        start_gh_token(chat_id)
         return
     if text.startswith("/start"):
         state.pop(chat_id, None)
