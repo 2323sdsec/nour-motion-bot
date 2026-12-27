@@ -43,6 +43,26 @@ def dispatch(mode, chat_id="", file_id=""):
         with urllib.request.urlopen(req, timeout=30) as resp:
             return resp.status in (201, 204), f"HTTP {resp.status}"
     except urllib.error.HTTPError as exc:
+        if exc.code != 403:
+            return False, f"GitHub رفض الطلب (HTTP {exc.code})"
+    except Exception:
+        return False, "تعذّر الوصول إلى GitHub"
+    # workflow_dispatch needs Actions:write; repository_dispatch needs
+    # Contents:write instead. A PAT may hold either one, so try the
+    # other door before falling back to the scheduled queue.
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{REPO}/dispatches",
+        data=json.dumps({"event_type": "render-map", "client_payload": {
+            "file_id": str(file_id), "chat_id": str(chat_id),
+            "map_url": mode}}).encode(), method="POST",
+        headers={"Authorization": f"Bearer {token}",
+                 "Accept": "application/vnd.github+json",
+                 "Content-Type": "application/json",
+                 "User-Agent": "Mozilla/5.0 (compatible; NourMotionBot/1.0)"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status in (201, 204), f"HTTP {resp.status}"
+    except urllib.error.HTTPError as exc:
         return False, f"GitHub رفض الطلب (HTTP {exc.code})"
     except Exception:
         return False, "تعذّر الوصول إلى GitHub"

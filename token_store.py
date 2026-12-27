@@ -143,24 +143,31 @@ def resolve_token():
 
 
 def verify_with_github(token, repo):
-    """True if GitHub accepts the token for this repo's workflow.
+    """True only if the token can actually dispatch the workflow.
 
-    Read-only GET on the workflow; dispatches nothing, spends nothing.
-    Returns (ok, http_status_or_0). Never logs the token.
+    A GET on the workflow proves nothing on a public repo (it succeeds
+    with any token), which once let a permission-less PAT be saved as
+    "valid" while every dispatch 403'd. Instead POST a dispatch with a
+    deliberately nonexistent ref: GitHub checks permission first, so
+    403 = missing Actions:write, while 422 (bad ref) = permission OK.
+    Nothing runs, nothing is spent. Never logs the token.
     """
     token = clean_token(token)
     if not token:
         return False, 0
     req = urllib.request.Request(
         f"https://api.github.com/repos/{repo}"
-        "/actions/workflows/render.yml",
+        "/actions/workflows/render.yml/dispatches",
+        data=json.dumps({"ref": "verify-only-nonexistent-ref"}).encode(),
+        method="POST",
         headers={"Authorization": f"Bearer {token}",
                  "Accept": "application/vnd.github+json",
+                 "Content-Type": "application/json",
                  "User-Agent": "Mozilla/5.0 (compatible; NourMotionBot/1.0)"})
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
-            return resp.status == 200, resp.status
+            return resp.status in (201, 204), resp.status
     except urllib.error.HTTPError as exc:
-        return False, exc.code
+        return exc.code == 422, exc.code
     except Exception:
         return False, 0
