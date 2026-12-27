@@ -227,13 +227,13 @@ async function handleQueue(request, env, url) {
     return json({ ok: true, queued: true });
   }
   if (url.pathname === "/queue/claim" && request.method === "POST") {
-    const listed = await env.LOGIN_KV.list({ prefix: "queue:", limit: 1 });
-    if (!listed.keys.length) return json({ empty: true });
-    const name = listed.keys[0].name;
-    const raw = await env.LOGIN_KV.get(name);
-    await env.LOGIN_KV.delete(name);
-    if (!raw) return json({ empty: true });
-    return json({ empty: false, job: JSON.parse(raw) });
+    const listed = await env.LOGIN_KV.list({ prefix: "queue:", limit: 5 });
+    for (const { name } of listed.keys) {
+      const raw = await env.LOGIN_KV.get(name);
+      await env.LOGIN_KV.delete(name);
+      if (raw) return json({ empty: false, job: JSON.parse(raw) });
+    }
+    return json({ empty: true });
   }
   if (url.pathname === "/queue/status") {
     const listed = await env.LOGIN_KV.list({ prefix: "queue:", limit: 100 });
