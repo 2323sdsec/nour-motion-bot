@@ -2,7 +2,7 @@ name: Render motion map
 # Actions = render/assembly only (ephemeral, public logs): no Google
 # sign-in session lives here. Full independent bot incl. Vids/Flow
 # generation runs from the Dockerfile (Railway/Docker) with a volume.
- on:
+on:
   schedule:
     - cron: '*/5 * * * *'
   workflow_dispatch:
