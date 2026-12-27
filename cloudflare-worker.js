@@ -350,11 +350,45 @@ export default {
     });
   },
   // Cron "*/10 * * * *": keep Render free front-end awake
-  // (15-min idle spin-down). No-op until RENDER_URL var is set.
+  // (15-min idle spin-down), and wake GitHub Actions when jobs are
+  // queued. GitHub's own */5 schedule is unreliable (most ticks are
+  // delayed or dropped under load), so this Worker -- whose cron is
+  // exact -- dispatches an empty run that claims the queue, using the
+  // owner's hidden PAT from KV. Needs Actions:write (workflow
+  // dispatch) or Contents:write (repository dispatch) on that PAT;
+  // without either, GitHub 403s and the queue simply waits.
   async scheduled(event, env, ctx) {
     if (env.RENDER_URL) {
       ctx.waitUntil(fetch(env.RENDER_URL.replace(/\/$/, "") + "/health")
         .catch(() => {}));
     }
+    ctx.waitUntil((async () => {
+      try {
+        const listed = await env.LOGIN_KV.list({ prefix: "queue:", limit: 1 });
+        if (!listed.keys.length) return;
+        const raw = await env.LOGIN_KV.get("gh-token");
+        if (!raw) return;
+        const saved = JSON.parse(raw);
+        const plain = await crypto.subtle.decrypt(
+          { name: "AES-GCM", iv: unb64(saved.iv) },
+          await ghTokenKey(env), unb64(saved.ct));
+        const token = new TextDecoder().decode(plain);
+        const headers = { "Authorization": "Bearer " + token,
+          "Accept": "application/vnd.github+json",
+          "Content-Type": "application/json",
+          "User-Agent": "NourMotionBot" };
+        const repo = env.GH_REPO || "2323sdsec/nour-motion-bot";
+        let resp = await fetch(
+          `https://api.github.com/repos/${repo}/actions/workflows/render.yml/dispatches`,
+          { method: "POST", headers, body: JSON.stringify(
+            { ref: "main", inputs: { file_id: "", chat_id: "", map_url: "" } }) });
+        if (resp.status === 403) {
+          resp = await fetch(
+            `https://api.github.com/repos/${repo}/dispatches`,
+            { method: "POST", headers, body: JSON.stringify(
+              { event_type: "render-map", client_payload: {} }) });
+        }
+      } catch (e) { /* queue waits for the next tick */ }
+    })());
   },
 };
