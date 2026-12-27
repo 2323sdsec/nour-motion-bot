@@ -3,7 +3,8 @@ name: Render motion map
 # sign-in session lives here. Full independent bot incl. Vids/Flow
 # generation runs from the Dockerfile (Railway/Docker) with a volume.
 
-on:  schedule:
+on:  on:
+  schedule:
     - cron: '*/5 * * * *'
   workflow_dispatch:
     inputs:
