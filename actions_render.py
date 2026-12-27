@@ -327,6 +327,7 @@ def main():
         import job_queue
         deadline = _time.time() + 25 * 60
         ran = 0
+        seen = set()
         while ran < 3 and _time.time() < deadline:
             try:
                 job = job_queue.claim()
@@ -335,6 +336,14 @@ def main():
                 break
             if not job:
                 break
+            # Skip exact resends (same chat+mode+map) so duplicate
+            # queue entries never generate twice or spend credit twice.
+            key = (str(job.get("chat_id", "")), str(job.get("mode", "")),
+                   str(job.get("file_id", "")))
+            if key in seen:
+                print("queue duplicate skipped", flush=True)
+                continue
+            seen.add(key)
             ran += 1
             print("queue job:", job.get("mode"), flush=True)
             _begin_job(job.get("id", ""), job.get("chat_id", ""))
