@@ -1,1 +1,76 @@
+name: Render motion map
+# Actions = render/assembly only (ephemeral, public logs): no Google
+# sign-in session lives here. Full independent bot incl. Vids/Flow
+# generation runs from the Dockerfile (Railway/Docker) with a volume.
 
+on:
+  workflow_dispatch:
+    inputs:
+      file_id:
+        description: "Telegram photo file_id (map stays out of the repo)"
+        required: false
+        type: string
+      chat_id:
+        description: "Telegram chat_id to send the video to"
+        required: false
+        type: string
+      map_url:
+        description: "Public map image URL (manual test alternative)"
+        required: false
+        type: string
+  repository_dispatch:
+    types: [render-map]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-map
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install ffmpeg and system libs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg libcairo2 libglib2.0-0 libgl1 fonts-noto-extra fonts-dejavu-core
+      - name: Install Python deps
+        run: pip install -r requirements.txt
+      - name: Compile and dry-run all bot modules (no credit spent)
+        run: |
+          python -m py_compile *.py
+          python -c "import vids_gen, flow_gen, vids_bridge, mcp_server; print('vids auth', vids_gen.auth_ready()); print(vids_gen.generate_scene('x','/tmp/x.mp4',dry_run=True)); print(flow_gen.generate_scene('x','/tmp/y.mp4',dry_run=True))"
+      - name: Fetch fonts, OCR model, generate PNG fallbacks from SVG
+        run: |
+          mkdir -p fonts models assets
+          KUFI=$(find /usr/share/fonts -iname 'NotoKufiArabic*ExtraBold*' | head -1)
+          [ -n "$KUFI" ] && cp "$KUFI" fonts/NotoKufiArabic-ExtraBold.ttf
+          cp /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf fonts/ || true
+          curl -fsSL -o models/arabic_PP-OCRv4_rec_infer.onnx https://huggingface.co/cycloneboy/arabic_PP-OCRv4_rec_infer/resolve/main/model.onnx || echo "OCR model fetch failed; Gemini path still works"
+          python -c "import cairosvg,glob,os; [cairosvg.svg2png(url=f, write_to='assets/'+os.path.splitext(os.path.basename(f))[0]+'.png', output_width=800) for f in glob.glob('assets-svg/*.svg')]"
+      - name: Render 1080x1920 and send to Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          FILE_ID: ${{ inputs.file_id || github.event.client_payload.file_id }}
+          CHAT_ID: ${{ inputs.chat_id || github.event.client_payload.chat_id }}
+          MAP_URL: ${{ inputs.map_url || github.event.client_payload.map_url }}
+        run: |
+          python actions_render.py \
+            --file-id "$FILE_ID" --chat-id "$CHAT_ID" --map-url "$MAP_URL"
+      - name: Upload video artifact (1 day)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: motion-video
+          path: output/actions-render.mp4
+          retention-days: 1
+          if-no-files-found: ignore
