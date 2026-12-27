@@ -18,6 +18,7 @@ import os
 import urllib.error
 import urllib.request
 
+import job_queue
 import token_store
 
 REPO = os.environ.get("GH_REPO", "2323sdsec/nour-motion-bot")
@@ -45,3 +46,18 @@ def dispatch(mode, chat_id="", file_id=""):
         return False, f"GitHub رفض الطلب (HTTP {exc.code})"
     except Exception:
         return False, "تعذّر الوصول إلى GitHub"
+
+
+def dispatch_or_queue(mode, chat_id="", file_id=""):
+    """Instant dispatch when a working PAT exists; otherwise queue the
+    job in KV for the scheduled Actions run. Returns (ok, queued, note).
+    The bot therefore works with NO PAT at all (max ~5 min wait)."""
+    ok, note = dispatch(mode, chat_id, file_id)
+    if ok:
+        return True, False, note
+    try:
+        if job_queue.push(mode, chat_id, file_id):
+            return True, True, "queued"
+    except Exception:
+        pass
+    return False, False, note

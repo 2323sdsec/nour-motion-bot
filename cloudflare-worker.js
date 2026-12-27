@@ -62,9 +62,14 @@ function key(k){fetch('/login/act?t='+T,{method:'POST',body:JSON.stringify({type
 document.getElementById('t').addEventListener('keydown',e=>{if(e.key==='Enter')send()});
 </script></body></html>`;
 
+function authed(request, env) {
+  return keyMatches(request.headers.get("X-Bot-Token"), env.BOT_TOKEN)
+    || keyMatches(request.headers.get("X-Proxy-Key"), env.PROXY_KEY);
+}
+
 async function loginRelay(request, env, url) {
   const path = url.pathname;
-  const botAuth = keyMatches(request.headers.get("X-Proxy-Key"), env.PROXY_KEY);
+  const botAuth = authed(request, env);
   if (path === "/login/register" && botAuth) {
     const { token } = await request.json();
     await cachePut(env, "token", token, "text/plain");
@@ -110,7 +115,7 @@ async function loginRelay(request, env, url) {
 // from GitHub Actions runners (X-Proxy-Key auth, same as login relay).
 // Nothing plaintext is stored; STATE_KEY lives only in Actions secrets.
 async function handleState(request, env, url) {
-  if (!keyMatches(request.headers.get("X-Proxy-Key"), env.PROXY_KEY)) {
+  if (!authed(request, env)) {
     return new Response("Forbidden", { status: 403 });
   }
   const key = url.pathname.slice("/state/".length);
@@ -199,12 +204,51 @@ async function handleGhToken(request, env, url) {
   return new Response("method", { status: 405 });
 }
 
+// --- Job queue: no GitHub PAT needed ---
+// Render front-end pushes jobs here; the scheduled GitHub Actions run
+// (cron */5, no credentials beyond existing repo secrets) claims the
+// oldest job and executes it. Auth: bot token (already a repo secret
+// and Render env) or proxy key. Jobs hold only mode/chat/file_id.
+async function handleQueue(request, env, url) {
+  if (!authed(request, env))
+    return new Response("Forbidden", { status: 403 });
+  const json = (obj, status = 200) => new Response(JSON.stringify(obj),
+    { status, headers: { "Content-Type": "application/json",
+                         "Cache-Control": "no-store" } });
+  if (url.pathname === "/queue/push" && request.method === "POST") {
+    const { mode, chat_id, file_id } = await request.json();
+    if (!mode || !chat_id) return json({ ok: false }, 400);
+    const key = "queue:" + String(Date.now()).padStart(14, "0") + ":"
+      + Math.random().toString(36).slice(2, 10);
+    await env.LOGIN_KV.put(key, JSON.stringify(
+      { mode: String(mode), chat_id: String(chat_id),
+        file_id: String(file_id || ""), at: Date.now() }),
+      { expirationTtl: 604800 });
+    return json({ ok: true, queued: true });
+  }
+  if (url.pathname === "/queue/claim" && request.method === "POST") {
+    const listed = await env.LOGIN_KV.list({ prefix: "queue:", limit: 1 });
+    if (!listed.keys.length) return json({ empty: true });
+    const name = listed.keys[0].name;
+    const raw = await env.LOGIN_KV.get(name);
+    await env.LOGIN_KV.delete(name);
+    if (!raw) return json({ empty: true });
+    return json({ empty: false, job: JSON.parse(raw) });
+  }
+  if (url.pathname === "/queue/status") {
+    const listed = await env.LOGIN_KV.list({ prefix: "queue:", limit: 100 });
+    return json({ pending: listed.keys.length });
+  }
+  return new Response("method", { status: 405 });
+}
+
 export default {
   async fetch(request, env) {
     const _u = new URL(request.url);
     if (_u.pathname.startsWith("/login")) return loginRelay(request, env, _u);
     if (_u.pathname.startsWith("/state/")) return handleState(request, env, _u);
     if (_u.pathname.startsWith("/gh-token")) return handleGhToken(request, env, _u);
+    if (_u.pathname.startsWith("/queue/")) return handleQueue(request, env, _u);
     if (!keyMatches(request.headers.get("X-Proxy-Key"), env.PROXY_KEY)) {
       return new Response("Forbidden", { status: 403 });
     }

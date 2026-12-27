@@ -499,17 +499,19 @@ def handle_map_photo(chat_id, msg, vids=False, tool=None):
                           "Google Vids في GitHub Actions. أرسلها لفيدز "
                           "أو قل «فيدز».", tool_menu(tool))
             return
-        ok, note = gh_dispatch.dispatch("vids-gen://", chat_id, file_id)
+        ok, queued, note = gh_dispatch.dispatch_or_queue(
+            "vids-gen://", chat_id, file_id)
         if ok:
-            send(chat_id, "استلمت الخريطة ✅ أرسلتها للتوليد في "
-                          "Google Vids بحسابك (GitHub Actions). "
-                          "أولّد كل مشهد، أجمعها بالعناوين العربية "
+            send(chat_id, "استلمت الخريطة ✅ "
+                          + ("حطيتها في طابور التوليد — تبدأ خلال "
+                             "٥ دقائق كحد أقصى. " if queued else
+                             "أرسلتها للتوليد في Google Vids بحسابك. ")
+                          + "أولّد كل مشهد، أجمعها بالعناوين العربية "
                           "والمؤثرات، وأرسل الفيديو هنا. ما تحتاج "
                           "تسوي شي.", tool_menu(tool))
         else:
             send(chat_id, "استلمت الخريطة بس تعثّر بدء التوليد: "
-                          f"{note}. أضف التوكن من «حسابي» ← "
-                          "«🔑 إضافة التوكن (مخفي)».")
+                          f"{note}. أعد إرسالها بعد شوي.")
         return
     try:
         image = download_photo(msg, chat_id)
@@ -607,10 +609,13 @@ def start_tool(chat_id, tool="vids"):
     if FRONT_ONLY:
         entry = last.get(chat_id) or {}
         if tool == "vids" and entry.get("file_id"):
-            ok, note = gh_dispatch.dispatch(
+            ok, queued, note = gh_dispatch.dispatch_or_queue(
                 "vids-gen://", chat_id, entry["file_id"])
-            send(chat_id, "أرسلتها للتوليد في Google Vids ✅ "
-                          "أرسل الفيديو هنا بعد التجميع."
+            send(chat_id, ("حطيتها في طابور التوليد ✅ تبدأ خلال "
+                           "٥ دقائق كحد أقصى، وأرسل الفيديو هنا."
+                           if queued else
+                           "أرسلتها للتوليد في Google Vids ✅ "
+                           "أرسل الفيديو هنا بعد التجميع.")
                  if ok else f"تعثّر بدء التوليد: {note}")
             return
         state[chat_id] = {"stage": "tool_map", "tool": tool}
@@ -737,13 +742,17 @@ def start_vids_login(chat_id):
     in the bot's browser only — never in Telegram, never logged."""
     global _vids_login_proc
     if FRONT_ONLY:
-        ok, note = gh_dispatch.dispatch("vids-login://", chat_id)
-        send(chat_id, "أفتح متصفح التوليد على Vids وأرسل لك رابط "
-                      "دخول مؤقتًا هنا خلال لحظات… سجّل مرة واحدة "
-                      "في صفحة قوقل، والجلسة تنحفظ مشفّرة، وبعدها "
-                      "أولّد وحدي."
-             if ok else f"تعثّر بدء الدخول: {note}. أضف التوكن من "
-                        "«حسابي» ← «🔑 إضافة التوكن (مخفي)».")
+        ok, queued, note = gh_dispatch.dispatch_or_queue(
+            "vids-login://", chat_id)
+        send(chat_id, ("طلب الدخول في الطابور — رابط الدخول يوصلك "
+                       "هنا خلال ٥ دقائق كحد أقصى. سجّل مرة واحدة "
+                       "في صفحة قوقل، والجلسة تنحفظ مشفّرة."
+                       if queued else
+                       "أفتح متصفح التوليد على Vids وأرسل لك رابط "
+                       "دخول مؤقتًا هنا خلال لحظات… سجّل مرة واحدة "
+                       "في صفحة قوقل، والجلسة تنحفظ مشفّرة، وبعدها "
+                       "أولّد وحدي.")
+             if ok else f"تعثّر بدء الدخول: {note}. حاول بعد شوي.")
         return
     if vids_gen.auth_ready():
         send(chat_id, "✅ جلسة Vids مسجلة عندي أصلًا، أولّد من حسابك مباشرة.")

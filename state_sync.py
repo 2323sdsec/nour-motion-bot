@@ -26,7 +26,10 @@ CHUNK = 18 * 1024 * 1024
 
 def _fernet():
     from cryptography.fernet import Fernet
-    key = os.environ["STATE_KEY"].strip()
+    # STATE_KEY if set; otherwise derive from the bot token, which
+    # already exists as a repo secret -- no extra secret to add.
+    key = (os.environ.get("STATE_KEY", "").strip()
+           or os.environ["TELEGRAM_BOT_TOKEN"].strip())
     if len(key) != 44:  # accept any passphrase, derive a Fernet key
         import hashlib
         key = base64.urlsafe_b64encode(
@@ -35,10 +38,15 @@ def _fernet():
 
 
 def _call(method, path, data=None):
-    base = os.environ["LOGIN_WORKER_URL"].rstrip("/")
+    base = (os.environ.get("LOGIN_WORKER_URL", "").strip().rstrip("/")
+            or "https://nour-motion-proxy.fsnoufh40.workers.dev")
+    headers = {}
+    if os.environ.get("LOGIN_PROXY_KEY", "").strip():
+        headers["X-Proxy-Key"] = os.environ["LOGIN_PROXY_KEY"].strip()
+    if os.environ.get("TELEGRAM_BOT_TOKEN", "").strip():
+        headers["X-Bot-Token"] = os.environ["TELEGRAM_BOT_TOKEN"].strip()
     req = urllib.request.Request(
-        base + path, data=data, method=method,
-        headers={"X-Proxy-Key": os.environ["LOGIN_PROXY_KEY"]})
+        base + path, data=data, method=method, headers=headers)
     with urllib.request.urlopen(req, timeout=120) as resp:
         return resp.read()
 

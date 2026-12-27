@@ -41,21 +41,27 @@ W, H = 1280, 800
 
 
 def _proxy():
-    # Independent host: LOGIN_WORKER_URL + LOGIN_PROXY_KEY env vars.
-    url = os.environ.get("LOGIN_WORKER_URL", "").strip()
+    # Independent host: worker URL defaults; auth is LOGIN_PROXY_KEY
+    # if set, else the bot token (already a repo secret) -- no extra
+    # secret needed. Returns (url, header_name, key).
+    url = (os.environ.get("LOGIN_WORKER_URL", "").strip().rstrip("/")
+           or "https://nour-motion-proxy.fsnoufh40.workers.dev")
     key = os.environ.get("LOGIN_PROXY_KEY", "").strip()
-    if url and key:
-        return url.rstrip("/"), key
+    if key:
+        return url, "X-Proxy-Key", key
+    key = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    if key:
+        return url, "X-Bot-Token", key
     with open(os.path.join(BASE, "proxy.json"), encoding="utf-8") as f:
         cfg = json.load(f)
-    return cfg["url"].rstrip("/"), cfg["key"]
+    return cfg["url"].rstrip("/"), "X-Proxy-Key", cfg["key"]
 
 
-def _call(url, key, data=None, ctype="application/json"):
+def _call(url, key, data=None, ctype="application/json", header="X-Proxy-Key"):
     # curl subprocess: urllib truncates through this VM's egress proxy
     # (same reason bot.py uses curl). Key via config file, never argv.
     with tempfile.NamedTemporaryFile("w", delete=False) as cfg:
-        cfg.write(f'header = "X-Proxy-Key: {key}"\n')
+        cfg.write(f'header = "{header}: {key}"\n')
         cfg.write(f'header = "Content-Type: {ctype}"\n')
         cfg.write('user-agent = "Mozilla/5.0 (compatible; NourMotionBot/1.0)"\n')
         cfg_path = cfg.name
@@ -90,10 +96,10 @@ def main():
     from playwright.sync_api import sync_playwright
     os.makedirs(PROFILE, exist_ok=True)
     os.chmod(VIDS_HOME, 0o700)
-    worker, key = _proxy()
+    worker, header, key = _proxy()
     token = secrets.token_urlsafe(24)
     _call(worker + "/login/register", key,
-          json.dumps({"token": token}).encode())
+          json.dumps({"token": token}).encode(), header=header)
     print("LOGIN_URL=" + f"{worker}/login?t={token}", flush=True)
     deadline = time.time() + 900
     ok = False
@@ -113,7 +119,7 @@ def main():
             while time.time() < deadline:
                 try:
                     for a in json.loads(
-                            _call(worker + "/login/actions", key) or b"[]"):
+                            _call(worker + "/login/actions", key, header=header) or b"[]"):
                         try:
                             if a.get("type") == "click":
                                 page.mouse.click(float(a["x"]) * W,
@@ -127,7 +133,7 @@ def main():
                             pass
                     _call(worker + "/login/shot", key,
                           page.screenshot(type="jpeg", quality=55),
-                          "image/jpeg")
+                          "image/jpeg", header=header)
                 except Exception:
                     pass
                 if "docs.google.com/videos" in page.url:
@@ -138,7 +144,7 @@ def main():
             ctx.close()
     finally:
         try:
-            _call(worker + "/login/close", key, b"{}")
+            _call(worker + "/login/close", key, b"{}", header=header)
         except Exception:
             pass
     if ok:

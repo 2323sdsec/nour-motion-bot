@@ -95,11 +95,10 @@ def send_message(chat_id, text, url=None):
 
 def _state(cmd):
     """Load/save encrypted session via KV; False if secrets missing."""
-    missing = [k for k in ("LOGIN_WORKER_URL", "LOGIN_PROXY_KEY",
-                           "STATE_KEY") if not os.environ.get(k)]
-    if missing:
-        print("state %s skipped, missing secrets: %s"
-              % (cmd, ",".join(missing)), flush=True)
+    # No extra secrets needed: worker URL defaults in state_sync,
+    # auth + encryption derive from TELEGRAM_BOT_TOKEN (repo secret).
+    if not os.environ.get("TELEGRAM_BOT_TOKEN"):
+        print("state %s skipped: no bot token" % cmd, flush=True)
         return False
     proc = subprocess.run([sys.executable,
                            os.path.join(BASE, "state_sync.py"), cmd],
@@ -234,8 +233,28 @@ def main():
     if mode.startswith("render://"):
         args.map_url = ""
     if not args.file_id and not args.map_url and not args.map_file:
-        print("dry-run: workflow + code OK, no map supplied",
-              flush=True)
+        # Scheduled run (cron */5): claim queued jobs -- this is the
+        # no-PAT path. Empty queue = successful no-op.
+        import time as _time
+        import job_queue
+        deadline = _time.time() + 25 * 60
+        ran = 0
+        while ran < 3 and _time.time() < deadline:
+            try:
+                job = job_queue.claim()
+            except Exception as exc:
+                print("queue claim failed:", str(exc)[:160], flush=True)
+                break
+            if not job:
+                break
+            ran += 1
+            print("queue job:", job.get("mode"), flush=True)
+            if str(job.get("mode", "")).startswith("vids-login://"):
+                mode_vids_login(job.get("chat_id", ""))
+            elif str(job.get("mode", "")).startswith("vids-gen://"):
+                mode_vids_gen(job.get("chat_id", ""),
+                              job.get("file_id", ""))
+        print("queue drained: %d job(s)" % ran, flush=True)
         return
 
     os.makedirs(os.path.join(BASE, "output"), exist_ok=True)
