@@ -5,7 +5,6 @@ name: Render motion map
  on:
   schedule:
     - cron: '*/5 * * * *'
-    - cron: '*/5 * * * *'
   workflow_dispatch:
     inputs:
       file_id:
