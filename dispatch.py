@@ -50,14 +50,26 @@ def dispatch(mode, chat_id="", file_id=""):
 
 def dispatch_or_queue(mode, chat_id="", file_id=""):
     """Instant dispatch when a working PAT exists; otherwise queue the
-    job in KV for the scheduled Actions run. Returns (ok, queued, note).
-    The bot therefore works with NO PAT at all (max ~5 min wait)."""
-    ok, note = dispatch(mode, chat_id, file_id)
-    if ok:
-        return True, False, note
+    job in KV for the scheduled Actions run.
+    Returns (ok, queued, note, job_id) -- job_id feeds the live status
+    indicator either way. Works with NO PAT at all (max ~5 min wait)."""
+    job_id = ""
     try:
-        if job_queue.push(mode, chat_id, file_id):
-            return True, True, "queued"
+        job_id = job_queue.track(mode, chat_id, file_id)
     except Exception:
         pass
-    return False, False, note
+    # Encode the job id in the mode so the runner can post progress.
+    ok, note = dispatch(mode + job_id if job_id else mode,
+                        chat_id, file_id)
+    if ok:
+        return True, False, note, job_id
+    try:
+        queued_id = job_queue.push(mode, chat_id, file_id, job_id)
+        if queued_id:
+            return True, True, "queued", queued_id
+    except Exception:
+        pass
+    if job_id:
+        job_queue.update(job_id, status="failed", stage="failed",
+                         note=note, chat_id=chat_id)
+    return False, False, note, job_id

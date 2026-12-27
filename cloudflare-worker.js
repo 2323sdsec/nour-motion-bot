@@ -204,40 +204,106 @@ async function handleGhToken(request, env, url) {
   return new Response("method", { status: 405 });
 }
 
-// --- Job queue: no GitHub PAT needed ---
+// --- Job queue + live status indicator ---
 // Render front-end pushes jobs here; the scheduled GitHub Actions run
-// (cron */5, no credentials beyond existing repo secrets) claims the
-// oldest job and executes it. Auth: bot token (already a repo secret
-// and Render env) or proxy key. Jobs hold only mode/chat/file_id.
+// (cron */5) claims the oldest job and executes it. Every job also gets
+// a status record (job:<id>) the bot polls to render a live indicator:
+// queued with countdown to the next cron tick, running with stage,
+// progress and heartbeat (stale heartbeat = probably off), done/failed.
+// Auth: bot token or proxy key. Records hold only mode/chat/file_id.
+function nextCronAt(now) {
+  const step = 5 * 60 * 1000;
+  return Math.floor(now / step) * step + step;
+}
 async function handleQueue(request, env, url) {
   if (!authed(request, env))
     return new Response("Forbidden", { status: 403 });
   const json = (obj, status = 200) => new Response(JSON.stringify(obj),
     { status, headers: { "Content-Type": "application/json",
                          "Cache-Control": "no-store" } });
-  if (url.pathname === "/queue/push" && request.method === "POST") {
-    const { mode, chat_id, file_id } = await request.json();
+  const now = Date.now();
+  const saveJob = async (job) => {
+    job.updated_at = Date.now();
+    await env.LOGIN_KV.put("job:" + job.id, JSON.stringify(job),
+                           { expirationTtl: 604800 });
+    if (job.chat_id)
+      await env.LOGIN_KV.put("lastjob:" + job.chat_id, job.id,
+                             { expirationTtl: 604800 });
+  };
+  if ((url.pathname === "/queue/push" || url.pathname === "/queue/track")
+      && request.method === "POST") {
+    const { mode, chat_id, file_id, id } = await request.json();
     if (!mode || !chat_id) return json({ ok: false }, 400);
-    const key = "queue:" + String(Date.now()).padStart(14, "0") + ":"
-      + Math.random().toString(36).slice(2, 10);
-    await env.LOGIN_KV.put(key, JSON.stringify(
-      { mode: String(mode), chat_id: String(chat_id),
-        file_id: String(file_id || ""), at: Date.now() }),
-      { expirationTtl: 604800 });
-    return json({ ok: true, queued: true });
+    const queued = url.pathname === "/queue/push";
+    const job = {
+      id: String(id || (now.toString(36)
+            + Math.random().toString(36).slice(2, 10))),
+      mode: String(mode), chat_id: String(chat_id),
+      file_id: String(file_id || ""), at: now,
+      status: queued ? "queued" : "running",
+      stage: queued ? "queued" : "dispatched",
+      progress: 0, total: 0, note: "",
+      eta_at: queued ? nextCronAt(now) : now + 8 * 60 * 1000,
+      heartbeat_at: queued ? 0 : now,
+    };
+    await saveJob(job);
+    if (queued) {
+      const key = "queue:" + String(now).padStart(14, "0") + ":" + job.id;
+      await env.LOGIN_KV.put(key, JSON.stringify(job),
+                             { expirationTtl: 604800 });
+    }
+    return json({ ok: true, queued, id: job.id, eta_at: job.eta_at,
+                  now, next_cron_at: nextCronAt(now) });
   }
   if (url.pathname === "/queue/claim" && request.method === "POST") {
     const listed = await env.LOGIN_KV.list({ prefix: "queue:", limit: 5 });
     for (const { name } of listed.keys) {
       const raw = await env.LOGIN_KV.get(name);
       await env.LOGIN_KV.delete(name);
-      if (raw) return json({ empty: false, job: JSON.parse(raw) });
+      if (!raw) continue;
+      const job = JSON.parse(raw);
+      if (!job.id) job.id = name.split(":").pop();
+      job.status = "running"; job.stage = "claimed";
+      job.heartbeat_at = now; job.claimed_at = now;
+      job.eta_at = now + 8 * 60 * 1000;
+      await saveJob(job);
+      return json({ empty: false, job, now });
     }
-    return json({ empty: true });
+    return json({ empty: true, now, next_cron_at: nextCronAt(now) });
+  }
+  if (url.pathname === "/queue/update" && request.method === "POST") {
+    const body = await request.json();
+    if (!body.id) return json({ ok: false }, 400);
+    const raw = await env.LOGIN_KV.get("job:" + body.id);
+    const job = raw ? JSON.parse(raw)
+      : { id: String(body.id), chat_id: String(body.chat_id || ""),
+          mode: "", at: now };
+    for (const k of ["status", "stage", "note"])
+      if (body[k] !== undefined) job[k] = String(body[k]).slice(0, 200);
+    for (const k of ["progress", "total"])
+      if (body[k] !== undefined) job[k] = Number(body[k]) || 0;
+    if (body.eta_seconds !== undefined)
+      job.eta_at = now + Math.max(0, Number(body.eta_seconds) || 0) * 1000;
+    job.heartbeat_at = now;
+    await saveJob(job);
+    return json({ ok: true, now });
+  }
+  if (url.pathname === "/queue/job") {
+    let id = url.searchParams.get("id") || "";
+    const chat = url.searchParams.get("chat_id") || "";
+    if (!id && chat) id = (await env.LOGIN_KV.get("lastjob:" + chat)) || "";
+    const listed = await env.LOGIN_KV.list({ prefix: "queue:", limit: 100 });
+    if (!id) return json({ job: null, pending: listed.keys.length,
+                           now, next_cron_at: nextCronAt(now) });
+    const raw = await env.LOGIN_KV.get("job:" + id);
+    return json({ job: raw ? JSON.parse(raw) : null,
+                  pending: listed.keys.length,
+                  now, next_cron_at: nextCronAt(now) });
   }
   if (url.pathname === "/queue/status") {
     const listed = await env.LOGIN_KV.list({ prefix: "queue:", limit: 100 });
-    return json({ pending: listed.keys.length });
+    return json({ pending: listed.keys.length, now,
+                  next_cron_at: nextCronAt(now) });
   }
   return new Response("method", { status: 405 });
 }

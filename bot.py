@@ -27,6 +27,7 @@ import vids_bridge
 import flow_gen
 import vids_gen
 import dispatch as gh_dispatch
+import job_queue
 import token_store
 
 # Render front-end mode: chat/polling/dispatch only. Heavy Chromium
@@ -151,6 +152,7 @@ MAIN_MENU = {
         [{"text": "✨ Gemini — توليد المشاهد", "callback_data": "tool:gemini"}],
         [{"text": "🎬 Google Vids — توليد المشاهد", "callback_data": "tool:vids"}],
         [{"text": "👤 حسابي — بريدي وحالة الأدوات", "callback_data": "account"}],
+        [{"text": "📊 الحالة — شغال؟ كم باقي؟", "callback_data": "status"}],
         [{"text": "🧹 Close all", "callback_data": "closeall"}],
         [{"text": "📂 سيناريوهاتي", "callback_data": "scenarios"}],
         [{"text": "👑 ملفي", "callback_data": "profile"},
@@ -345,7 +347,11 @@ def send(chat_id, text, menu=None):
     payload = {"chat_id": chat_id, "text": text}
     if menu:
         payload["reply_markup"] = menu
-    call("sendMessage", payload)
+    try:
+        return call("sendMessage", payload)
+    except Exception as exc:
+        print("send error:", str(exc)[:160], flush=True)
+        return {}
 
 
 def handle_callback(cb):
@@ -400,6 +406,8 @@ def handle_callback(cb):
         send(chat_id, f"حلو. أرسل عناوين المشاهد بالترتيب، عنوان لكل مشهد في سطر ({st.get('scenes', 6)} عناوين).")
     elif data == "pipeline" or data.startswith("tool:"):
         start_tool(chat_id, data.split(":", 1)[1] if ":" in data else "vids")
+    elif data == "status":
+        send_status(chat_id)
     elif data == "account":
         state[chat_id] = {"stage": "account"}
         send_account(chat_id)
@@ -478,6 +486,157 @@ def finalize_ingest(chat_id, st):
         send(chat_id, "صار خطأ أثناء التركيب. السيناريو محفوظ في «سيناريوهاتي»، تقدر تطلب توليده من جديد.")
 
 
+# --- Live status indicator: شغال/طافي + كم باقي ---
+# One message per job, edited every 15s from the KV job record:
+# queued -> countdown to the next */5 cron tick; running -> stage,
+# scene progress bar, ETA countdown and heartbeat age (stale
+# heartbeat = probably off); done/failed -> final state.
+_STAGE_AR = {
+    "queued": "في الطابور، أنتظر دور التوليد",
+    "dispatched": "أُرسلت للتوليد",
+    "claimed": "بدأ التوليد فعليًا",
+    "extracting": "أقرأ الخريطة وأجهّز المشاهد",
+    "generating": "أولّد المشاهد في Google Vids",
+    "assembling": "أجمّع الفيديو بالعناوين والمؤثرات",
+    "login": "أفتح متصفح الدخول على Vids",
+    "done": "خلصت ✅",
+    "failed": "تعثّرت",
+}
+_STAGE_FRAC = {"queued": 0.05, "dispatched": 0.1, "claimed": 0.15,
+               "extracting": 0.25, "login": 0.4, "assembling": 0.9,
+               "done": 1.0, "failed": 1.0}
+
+
+def _mmss(seconds):
+    seconds = max(0, int(seconds))
+    return f"{seconds // 60}:{seconds % 60:02d}"
+
+
+def _bar(frac):
+    filled = max(1 if frac > 0 else 0, min(10, round(frac * 10)))
+    return "▰" * filled + "▱" * (10 - filled)
+
+
+def status_text(data, chat_id=None):
+    """Render the indicator from a job_queue.job_status() payload."""
+    now = (data.get("now") or int(time.time() * 1000)) / 1000.0
+    job = data.get("job")
+    pending = data.get("pending", 0)
+    lines = ["📊 مؤشر الحالة"]
+    if not job:
+        lines.append("🟢 البوت شغال (ردّي هذا دليله).")
+        lines.append(f"الطابور: {pending} مهمة تنتظر.")
+        lines.append("ما عندك مهمة جارية — أرسل خريطة وأبدأ، "
+                     "وأوريك العدّاد هنا لحظة بلحظة.")
+        return "\n".join(lines)
+    status = job.get("status", "")
+    stage = job.get("stage", status)
+    eta = (job.get("eta_at") or 0) / 1000.0
+    heartbeat = (job.get("heartbeat_at") or 0) / 1000.0
+    started = (job.get("at") or 0) / 1000.0
+    progress, total = job.get("progress") or 0, job.get("total") or 0
+    if stage == "generating" and total:
+        frac = 0.3 + 0.55 * min(1.0, progress / total)
+    else:
+        frac = _STAGE_FRAC.get(stage, 0.1)
+    if status == "queued":
+        wait = eta - now
+        if wait > 0:
+            lines.append("🟡 شغال — مهمتك في الطابور.")
+            lines.append(f"⏳ يبدأ التوليد خلال {_mmss(wait)} "
+                         "(دورة كل ٥ دقائق).")
+        elif now - started > 12 * 60:
+            lines.append("🔴 ما بدأ التوليد من زمان — يمكن جدولة "
+                         "التوليد واقفة/طافية. أعد إرسال الخريطة، "
+                         "وإذا تكرر أخبرني هنا.")
+            lines.append(f"⏳ منتظرة من {_mmss(now - started)}.")
+        else:
+            lines.append("🟠 شغال بس دور التوليد متأخر شوي عن موعده.")
+            lines.append(f"⏳ منتظرة من {_mmss(now - started)} — "
+                         "عادة يبدأ بأي لحظة.")
+    elif status == "running":
+        age = now - heartbeat if heartbeat else 9999
+        if age <= 150:
+            lines.append("🟢 شغال الحين — التوليد ماشي.")
+        else:
+            lines.append(f"🔴 ما فيه نبض من {_mmss(age)} — يمكن "
+                         "التوليد طفى/تعطّل. إذا زاد عن ٥ دقائق "
+                         "أعد إرسال الخريطة.")
+        lines.append(f"المرحلة: {_STAGE_AR.get(stage, stage)}"
+                     + (f" — مشهد {progress}/{total}"
+                        if stage == "generating" and total else ""))
+        if eta > now:
+            lines.append(f"⏳ الباقي تقريبًا {_mmss(eta - now)}.")
+        elif age <= 150:
+            lines.append("⏳ قرب يخلص — أطول من التقدير شوي.")
+    elif status == "done":
+        lines.append("✅ خلصت المهمة — الفيديو/النتيجة وصلك هنا فوق.")
+    elif status == "failed":
+        lines.append("🔴 تعثّرت المهمة"
+                     + (f": {job.get('note')}" if job.get("note") else "")
+                     + ". أعد إرسال الخريطة.")
+    else:
+        lines.append(f"الحالة: {status}")
+    lines.append(f"{_bar(frac)} {int(frac * 100)}٪")
+    if pending:
+        lines.append(f"بالطابور بعدك: {pending} مهمة.")
+    lines.append("يتحدّث هذا المؤشر كل ١٥ ثانية. أو اكتب «الحالة» "
+                 "أي وقت.")
+    return "\n".join(lines)
+
+
+def send_status(chat_id):
+    try:
+        data = job_queue.job_status(chat_id=chat_id)
+    except Exception:
+        data = {"job": None, "pending": 0}
+    send(chat_id, status_text(data, chat_id),
+         {"inline_keyboard": [[
+             {"text": "📊 تحديث الحالة", "callback_data": "status"}],
+             [{"text": "⬅️ القائمة الرئيسية", "callback_data": "menu"}]]})
+
+
+def start_status_indicator(chat_id, job_id):
+    """Send the indicator message and keep editing it until done."""
+    if not job_id:
+        return
+    try:
+        data = job_queue.job_status(job_id=job_id)
+    except Exception:
+        data = {"job": {"status": "queued", "stage": "queued",
+                        "at": int(time.time() * 1000),
+                        "eta_at": int(time.time() * 1000) + 300000},
+                "pending": 0, "now": int(time.time() * 1000)}
+    result = send(chat_id, status_text(data, chat_id))
+    msg_id = ((result or {}).get("result") or {}).get("message_id")
+    if not msg_id:
+        return
+
+    def _watch():
+        last_text = None
+        deadline = time.time() + 45 * 60
+        while time.time() < deadline:
+            time.sleep(15)
+            try:
+                data = job_queue.job_status(job_id=job_id)
+            except Exception:
+                continue
+            text = status_text(data, chat_id)
+            if text != last_text:
+                last_text = text
+                try:
+                    call("editMessageText",
+                         {"chat_id": chat_id, "message_id": msg_id,
+                          "text": text})
+                except Exception:
+                    pass
+            job = data.get("job") or {}
+            if job.get("status") in ("done", "failed"):
+                return
+    threading.Thread(target=_watch, daemon=True).start()
+
+
+
 def handle_map_photo(chat_id, msg, vids=False, tool=None):
     """A map image is enough: extract everything and render, zero questions.
     With tool set, the map is queued for Flow/Gemini/Vids generation
@@ -499,16 +658,15 @@ def handle_map_photo(chat_id, msg, vids=False, tool=None):
                           "Google Vids في GitHub Actions. أرسلها لفيدز "
                           "أو قل «فيدز».", tool_menu(tool))
             return
-        ok, queued, note = gh_dispatch.dispatch_or_queue(
+        ok, queued, note, job_id = gh_dispatch.dispatch_or_queue(
             "vids-gen://", chat_id, file_id)
         if ok:
             send(chat_id, "استلمت الخريطة ✅ "
-                          + ("حطيتها في طابور التوليد — تبدأ خلال "
-                             "٥ دقائق كحد أقصى. " if queued else
+                          + ("حطيتها في طابور التوليد. " if queued else
                              "أرسلتها للتوليد في Google Vids بحسابك. ")
-                          + "أولّد كل مشهد، أجمعها بالعناوين العربية "
-                          "والمؤثرات، وأرسل الفيديو هنا. ما تحتاج "
-                          "تسوي شي.", tool_menu(tool))
+                          + "المؤشر تحت يوريك شغال/طافي وكم باقي، "
+                          "ويتحدّث كل ١٥ ثانية.", tool_menu(tool))
+            start_status_indicator(chat_id, job_id)
         else:
             send(chat_id, "استلمت الخريطة بس تعثّر بدء التوليد: "
                           f"{note}. أعد إرسالها بعد شوي.")
@@ -609,14 +767,16 @@ def start_tool(chat_id, tool="vids"):
     if FRONT_ONLY:
         entry = last.get(chat_id) or {}
         if tool == "vids" and entry.get("file_id"):
-            ok, queued, note = gh_dispatch.dispatch_or_queue(
+            ok, queued, note, job_id = gh_dispatch.dispatch_or_queue(
                 "vids-gen://", chat_id, entry["file_id"])
-            send(chat_id, ("حطيتها في طابور التوليد ✅ تبدأ خلال "
-                           "٥ دقائق كحد أقصى، وأرسل الفيديو هنا."
+            send(chat_id, ("حطيتها في طابور التوليد ✅ المؤشر تحت "
+                           "يوريك كم باقي."
                            if queued else
                            "أرسلتها للتوليد في Google Vids ✅ "
-                           "أرسل الفيديو هنا بعد التجميع.")
+                           "المؤشر تحت يوريك كم باقي.")
                  if ok else f"تعثّر بدء التوليد: {note}")
+            if ok:
+                start_status_indicator(chat_id, job_id)
             return
         state[chat_id] = {"stage": "tool_map", "tool": tool}
         send(chat_id, f"تمام، {name} 🎬 أرسل صورة الخريطة هنا "
@@ -742,7 +902,7 @@ def start_vids_login(chat_id):
     in the bot's browser only — never in Telegram, never logged."""
     global _vids_login_proc
     if FRONT_ONLY:
-        ok, queued, note = gh_dispatch.dispatch_or_queue(
+        ok, queued, note, job_id = gh_dispatch.dispatch_or_queue(
             "vids-login://", chat_id)
         send(chat_id, ("طلب الدخول في الطابور — رابط الدخول يوصلك "
                        "هنا خلال ٥ دقائق كحد أقصى. سجّل مرة واحدة "
@@ -753,6 +913,8 @@ def start_vids_login(chat_id):
                        "في صفحة قوقل، والجلسة تنحفظ مشفّرة، وبعدها "
                        "أولّد وحدي.")
              if ok else f"تعثّر بدء الدخول: {note}. حاول بعد شوي.")
+        if ok:
+            start_status_indicator(chat_id, job_id)
         return
     if vids_gen.auth_ready():
         send(chat_id, "✅ جلسة Vids مسجلة عندي أصلًا، أولّد من حسابك مباشرة.")
@@ -1125,6 +1287,10 @@ def handle_message(msg):
         state.pop(chat_id, None)
         send(chat_id, "تمام، وقّفنا هنا. وش تبغا نسوي الحين؟ فيديو جديد، خريطة، رفرنس، ولا سيناريوهاتك؟", MAIN_MENU)
         return
+    if text.startswith("/status") or _norm(text) in (
+            "الحاله", "الحالة", "كم باقي", "شغال", "طافي", "المؤشر"):
+        send_status(chat_id)
+        return
     if text.startswith("/vidslogin"):
         start_vids_login(chat_id)
         return
@@ -1317,6 +1483,8 @@ def main():
             {"command": "start", "description": "القائمة الرئيسية"},
             {"command": "closeall",
              "description": "Close all — أقفل كل السابق ونظّف الانتظار"},
+            {"command": "status",
+             "description": "الحالة — شغال/طافي وكم باقي"},
             {"command": "vidslogin",
              "description": "دخول Vids عند البوت مرة واحدة"},
             {"command": "help", "description": "مساعدة"},

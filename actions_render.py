@@ -20,8 +20,11 @@ STATE_KEY (owner-set in Actions secrets; never in repo/logs).
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
+import threading
+import time
 import urllib.parse
 import urllib.request
 
@@ -92,6 +95,48 @@ def send_message(chat_id, text, url=None):
     except Exception as exc:
         print("sendMessage error:", str(exc)[:160], flush=True)
 
+# --- Live status indicator feed (KV job record the bot polls) ---
+_JOB = {"id": "", "chat_id": "", "stage": "claimed", "progress": 0,
+        "total": 0, "eta": 480}
+
+
+def _progress(stage=None, status=None, progress=None, total=None,
+              eta_seconds=None, note=None):
+    if stage is not None:
+        _JOB["stage"] = stage
+    if progress is not None:
+        _JOB["progress"] = progress
+    if total is not None:
+        _JOB["total"] = total
+    if eta_seconds is not None:
+        _JOB["eta"] = eta_seconds
+    if not _JOB["id"]:
+        return
+    try:
+        import job_queue
+        job_queue.update(_JOB["id"], stage=_JOB["stage"], status=status,
+                         progress=_JOB["progress"], total=_JOB["total"],
+                         eta_seconds=_JOB["eta"], note=note,
+                         chat_id=_JOB["chat_id"])
+    except Exception:
+        pass
+
+
+def _heartbeat():
+    """Keep the indicator's نبض fresh while this runner works."""
+    while True:
+        time.sleep(60)
+        if _JOB["id"]:
+            _progress(eta_seconds=max(0, _JOB["eta"] - 60))
+
+
+def _begin_job(job_id, chat_id):
+    _JOB.update(id=str(job_id or ""), chat_id=str(chat_id or ""),
+                stage="claimed", progress=0, total=0, eta=480)
+    if _JOB["id"]:
+        _progress(status="running", eta_seconds=480)
+        threading.Thread(target=_heartbeat, daemon=True).start()
+
 
 def _state(cmd):
     """Load/save encrypted session via KV; False if secrets missing."""
@@ -112,9 +157,11 @@ def _state(cmd):
 
 
 def mode_vids_login(chat_id):
+    _progress(stage="login", eta_seconds=240)
     _state("load")
     import vids_gen
     if vids_gen.auth_ready():
+        _progress(stage="done", status="done", eta_seconds=0)
         send_message(chat_id, "✅ جلسة Vids مسجلة عندي أصلًا، "
                               "أولّد من حسابك مباشرة.")
         return
@@ -141,14 +188,18 @@ def mode_vids_login(chat_id):
     proc.wait()
     if ok:
         _state("save")
+        _progress(stage="done", status="done", eta_seconds=0)
         send_message(chat_id, "✅ تم الدخول وحفظت الجلسة مشفّرة. "
                               "أرسل الخريطة وأولّد وحدي.")
     else:
+        _progress(stage="failed", status="failed", eta_seconds=0,
+                  note="ما اكتمل دخول Vids")
         send_message(chat_id, "ما اكتمل الدخول. اضغط «🔐 دخول Vids "
                               "عند البوت» في «حسابي» وحاول مرة ثانية.")
 
 
 def mode_vids_gen(chat_id, file_id, map_url=""):
+    _progress(stage="extracting", eta_seconds=420)
     os.makedirs(os.path.join(BASE, "scenarios", "inbox"), exist_ok=True)
     image = os.path.join(BASE, "scenarios", "inbox", "map.jpg")
     if file_id:
@@ -158,6 +209,8 @@ def mode_vids_gen(chat_id, file_id, map_url=""):
                 open(image, "wb") as fh:
             fh.write(resp.read())
     else:
+        _progress(stage="failed", status="failed", eta_seconds=0,
+                  note="وصل الطلب بلا خريطة")
         send_message(chat_id, "وصل طلب التوليد بلا خريطة. أعد إرسالها.")
         return
     from map_extract import extract_map
@@ -180,18 +233,42 @@ def mode_vids_gen(chat_id, file_id, map_url=""):
         scene_images=info.get("scene_images"),
         bg_color=info.get("bg_color"), scene_bgs=info.get("scene_bgs"))
     job = vids_bridge.create_job(chat_id, sc, image, tool="vids")
+    scenes = int(job.get("scenes") or info.get("scenes") or 6)
+    _progress(stage="generating", progress=0, total=scenes,
+              eta_seconds=60 + scenes * 40)
     _state("load")
     if not vids_gen.auth_ready():
+        _progress(stage="failed", status="failed", eta_seconds=0,
+                  note="جلسة Vids لسه ما تسجّلت — ادخل مرة من حسابي")
         send_message(
             chat_id,
             "⚠️ بصراحة: جلسة Vids لسه ما تسجّلت عندي. اضغط "
             "«🔐 دخول Vids عند البوت» في «حسابي» مرة واحدة، "
             "وبعدها أعد إرسال الخريطة وأولّد وحدي.")
         return
-    vids_gen.set_notify(lambda cid, txt: send_message(cid, txt))
+    _done_scenes = [0]
+
+    def _notify(cid, txt):
+        send_message(cid, txt)
+        m = re.search(r"بدأت توليد (\d+)", txt)
+        if m:
+            _progress(stage="generating", progress=0,
+                      total=int(m.group(1)),
+                      eta_seconds=60 + int(m.group(1)) * 40)
+        elif "مشهد" in txt and ("✅" in txt or "⚠️" in txt):
+            _done_scenes[0] += 1
+            left = max(0, scenes - _done_scenes[0])
+            _progress(stage="generating", progress=_done_scenes[0],
+                      total=scenes, eta_seconds=60 + left * 40)
+        elif "أجمع الفيديو" in txt:
+            _progress(stage="assembling", progress=scenes,
+                      total=scenes, eta_seconds=90)
+    vids_gen.set_notify(_notify)
     done = vids_gen.process_job(vids_bridge.job_dir(job["job_id"]))
     _state("save")  # refreshed cookies, encrypted
     if len(done) < int(job["scenes"]):
+        _progress(stage="failed", status="failed", eta_seconds=0,
+                  note="تعثّر توليد بعض المشاهد")
         send_message(chat_id, "تعثّر توليد بعض المشاهد في Vids "
                               "(%d/%d). ما أعيد المحاولة تلقائيًا "
                               "حتى لا يُخصم رصيدك مرتين."
@@ -200,11 +277,15 @@ def mode_vids_gen(chat_id, file_id, map_url=""):
     job2 = dict(job)
     job2["_dir"] = vids_bridge.job_dir(job["job_id"])
     job2["_clips"] = vids_bridge.inbox_clips(job2)
+    _progress(stage="assembling", progress=scenes, total=scenes,
+              eta_seconds=90)
     result = vids_bridge.assemble_job(job2)
     if chat_id:
         send_video(chat_id, result["out"],
                    caption="⚡ %s — Google Vids + تجميع البوت"
                    % job.get("brand", ""))
+    _progress(stage="done", status="done", progress=scenes,
+              total=scenes, eta_seconds=0)
     print("vids-gen done:", result["out"], flush=True)
 
 
@@ -219,11 +300,18 @@ def main():
     args = ap.parse_args()
 
     mode = (args.map_url or "").strip()
-    if mode.startswith("vids-login://"):
-        mode_vids_login(args.chat_id)
-        return
-    if mode.startswith("vids-gen://"):
-        mode_vids_gen(args.chat_id, args.file_id)
+    if mode.startswith(("vids-login://", "vids-gen://")):
+        _begin_job(mode.split("://", 1)[1].strip(), args.chat_id)
+        try:
+            if mode.startswith("vids-login://"):
+                mode_vids_login(args.chat_id)
+            else:
+                mode_vids_gen(args.chat_id, args.file_id)
+        except Exception as exc:
+            _progress(stage="failed", status="failed", eta_seconds=0,
+                      note="خطأ أثناء التنفيذ")
+            print("job failed:", str(exc)[:200], flush=True)
+            raise
         return
     if mode.startswith(("flow-gen://", "gemini-gen://")):
         send_message(args.chat_id,
@@ -249,11 +337,17 @@ def main():
                 break
             ran += 1
             print("queue job:", job.get("mode"), flush=True)
-            if str(job.get("mode", "")).startswith("vids-login://"):
-                mode_vids_login(job.get("chat_id", ""))
-            elif str(job.get("mode", "")).startswith("vids-gen://"):
-                mode_vids_gen(job.get("chat_id", ""),
-                              job.get("file_id", ""))
+            _begin_job(job.get("id", ""), job.get("chat_id", ""))
+            try:
+                if str(job.get("mode", "")).startswith("vids-login://"):
+                    mode_vids_login(job.get("chat_id", ""))
+                elif str(job.get("mode", "")).startswith("vids-gen://"):
+                    mode_vids_gen(job.get("chat_id", ""),
+                                  job.get("file_id", ""))
+            except Exception as exc:
+                _progress(stage="failed", status="failed",
+                          eta_seconds=0, note="خطأ أثناء التنفيذ")
+                print("queue job failed:", str(exc)[:200], flush=True)
         print("queue drained: %d job(s)" % ran, flush=True)
         return
 
